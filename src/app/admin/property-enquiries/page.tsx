@@ -12,6 +12,7 @@ interface BookingPayment {
   enquiry_id: string;
   total_booking_amount_paise: number | string;
   amount_paise: number | string;
+  advance_percentage: number | string | null;
   currency: string | null;
   status: string;
   razorpay_payment_link_id: string | null;
@@ -67,7 +68,6 @@ export default function AdminPropertyEnquiries() {
   // Razorpay payment-link form state
   const [bookingAmount, setBookingAmount] = useState("");
   const [paymentType, setPaymentType] = useState<"advance_20" | "advance_30" | "full" | "custom">("advance_20");
-  const [customAmount, setCustomAmount] = useState("");
   const [creatingPaymentLink, setCreatingPaymentLink] = useState(false);
   const [generatedPaymentLink, setGeneratedPaymentLink] = useState<string | null>(null);
   const [generatedPaymentAmount, setGeneratedPaymentAmount] = useState<number | null>(null);
@@ -112,7 +112,7 @@ export default function AdminPropertyEnquiries() {
         const enquiryIds = enquiryRows.map((item) => item.id);
         const { data: paymentRows, error: paymentError } = await supabase
           .from("booking_payments")
-          .select("id, enquiry_id, total_booking_amount_paise, amount_paise, currency, status, razorpay_payment_link_id, razorpay_payment_link_url, razorpay_payment_id, paid_at, created_at")
+          .select("id, enquiry_id, total_booking_amount_paise, amount_paise, advance_percentage, currency, status, razorpay_payment_link_id, razorpay_payment_link_url, razorpay_payment_id, paid_at, created_at")
           .in("enquiry_id", enquiryIds)
           .order("created_at", { ascending: false });
 
@@ -190,19 +190,19 @@ export default function AdminPropertyEnquiries() {
     }
   };
 
-  const handleCreatePaymentLink = async () => {
+  const handleCreatePaymentLink = async (stage: "initial" | "remaining") => {
     if (!supabase || !selectedEnquiry) return;
 
+    const summary = paymentSummaries[selectedEnquiry.id];
     const total = Number(bookingAmount);
-    const custom = Number(customAmount);
 
-    if (!Number.isFinite(total) || total <= 0) {
+    if (stage === "initial" && (!Number.isFinite(total) || total <= 0)) {
       alert("Please enter a valid total booking amount.");
       return;
     }
 
-    if (paymentType === "custom" && (!Number.isFinite(custom) || custom <= 0 || custom > total)) {
-      alert("Please enter a valid custom amount that does not exceed the total booking amount.");
+    if (stage === "remaining" && (!summary || summary.pendingPaise <= 0)) {
+      alert("There is no remaining balance to collect.");
       return;
     }
 
@@ -211,12 +211,17 @@ export default function AdminPropertyEnquiries() {
 
     try {
       const { data, error } = await supabase.functions.invoke("create-razorpay-order", {
-        body: {
-          enquiry_id: selectedEnquiry.id,
-          total_booking_amount: total,
-          payment_type: paymentType,
-          custom_amount: paymentType === "custom" ? custom : undefined,
-        },
+        body: stage === "initial"
+          ? {
+              enquiry_id: selectedEnquiry.id,
+              payment_stage: "initial",
+              total_booking_amount: total,
+              payment_type: paymentType,
+            }
+          : {
+              enquiry_id: selectedEnquiry.id,
+              payment_stage: "remaining",
+            },
       });
 
       if (error) throw error;
@@ -232,7 +237,11 @@ export default function AdminPropertyEnquiries() {
         payment_link_id: data.payment_link_id,
         amount_paise: data.amount_paise,
         guest: selectedEnquiry.full_name,
+        payment_stage: stage,
       });
+
+      // Reload payment rows so the new link appears immediately in Payment History.
+      await fetchEnquiries();
     } catch (err: any) {
       console.error("Payment link generation failed:", err);
       alert(err?.message || "Unable to create payment link. Please try again.");
@@ -338,7 +347,7 @@ export default function AdminPropertyEnquiries() {
                 <tr
                   key={enquiry.id}
                   className="hover:bg-gray-50/50 transition-all group cursor-pointer"
-                  onClick={() => { setSelectedEnquiry(enquiry); setIsModalOpen(true); setGeneratedPaymentLink(null); setGeneratedPaymentAmount(null); setBookingAmount(""); setCustomAmount(""); setPaymentType("advance_20"); }}
+                  onClick={() => { setSelectedEnquiry(enquiry); setIsModalOpen(true); setGeneratedPaymentLink(null); setGeneratedPaymentAmount(null); setBookingAmount(""); setPaymentType("advance_20"); }}
                 >
                   <td className="px-8 py-6">
                     <div className="flex items-center gap-4">
@@ -555,6 +564,7 @@ export default function AdminPropertyEnquiries() {
                             <div>
                               <p className="text-sm font-bold text-gray-900">
                                 ₹{(Number(payment.amount_paise || 0) / 100).toLocaleString("en-IN", { maximumFractionDigits: 2 })}
+                                <span className="ml-2 text-[10px] font-semibold text-gray-500">{payment.advance_percentage ? (Number(payment.advance_percentage) === 100 ? "Full payment" : `${Number(payment.advance_percentage)}% advance`) : "Remaining payment"}</span>
                                 <span className={`ml-2 text-[10px] uppercase ${String(payment.status).toLowerCase() === "paid" ? "text-emerald-600" : "text-amber-600"}`}>{payment.status}</span>
                               </p>
                               <p className="text-[11px] text-gray-500 mt-1">
@@ -573,96 +583,158 @@ export default function AdminPropertyEnquiries() {
                 );
               })()}
 
-              {/* Razorpay Payment Link Generator */}
-              <div className="rounded-2xl border border-gray-200 p-5 space-y-4">
-                <div className="flex items-center gap-2">
-                  <CreditCard size={18} className="text-[#EC5B13]" />
-                  <h4 className="font-black text-gray-900">Generate Razorpay Payment Link</h4>
-                </div>
-                <p className="text-xs text-gray-500">Enter the agreed total booking amount. The payment link will be created in the currently configured Razorpay mode.</p>
+              {/* Payment Link Generator: initial advance or automatically calculated balance */}
+              {(() => {
+                const summary = paymentSummaries[selectedEnquiry.id];
+                const hasPaymentRecord = Boolean(summary && summary.totalPaise > 0);
+                const isFullyPaid = Boolean(summary && summary.totalPaise > 0 && summary.pendingPaise <= 0);
+                const hasReceivedPayment = Boolean(summary && summary.receivedPaise > 0);
+                const pendingLink = summary?.payments.find(
+                  (payment) => String(payment.status).toLowerCase() === "created" && payment.razorpay_payment_link_url
+                );
 
-                <div>
-                  <label className="block text-xs font-bold text-gray-600 mb-2">Total Booking Amount (INR)</label>
-                  <input
-                    type="number"
-                    min="1"
-                    step="0.01"
-                    value={bookingAmount}
-                    onChange={(e) => { setBookingAmount(e.target.value); setGeneratedPaymentLink(null); }}
-                    placeholder="e.g. 50000"
-                    className="w-full rounded-xl border border-gray-200 px-4 py-3 text-sm outline-none focus:border-[#EC5B13] focus:ring-2 focus:ring-[#EC5B13]/10"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-xs font-bold text-gray-600 mb-2">Payment Type</label>
-                  <select
-                    value={paymentType}
-                    onChange={(e) => { setPaymentType(e.target.value as "advance_20" | "advance_30" | "full" | "custom"); setGeneratedPaymentLink(null); }}
-                    className="w-full rounded-xl border border-gray-200 bg-white px-4 py-3 text-sm outline-none focus:border-[#EC5B13]"
-                  >
-                    <option value="advance_20">20% Advance</option>
-                    <option value="advance_30">30% Advance</option>
-                    <option value="full">Full Payment</option>
-                    <option value="custom">Custom Amount</option>
-                  </select>
-                </div>
-
-                {paymentType === "custom" && (
-                  <div>
-                    <label className="block text-xs font-bold text-gray-600 mb-2">Custom Payment Amount (INR)</label>
-                    <input
-                      type="number"
-                      min="1"
-                      step="0.01"
-                      value={customAmount}
-                      onChange={(e) => { setCustomAmount(e.target.value); setGeneratedPaymentLink(null); }}
-                      placeholder="Enter custom amount"
-                      className="w-full rounded-xl border border-gray-200 px-4 py-3 text-sm outline-none focus:border-[#EC5B13] focus:ring-2 focus:ring-[#EC5B13]/10"
-                    />
-                  </div>
-                )}
-
-                {bookingAmount && Number(bookingAmount) > 0 && (
-                  <div className="rounded-xl bg-gray-50 p-3 text-sm flex items-center justify-between">
-                    <span className="text-gray-500">Payment amount</span>
-                    <strong className="text-gray-900">
-                      ₹{(paymentType === "advance_20" ? Number(bookingAmount) * 0.2 : paymentType === "advance_30" ? Number(bookingAmount) * 0.3 : paymentType === "full" ? Number(bookingAmount) : Number(customAmount || 0)).toLocaleString("en-IN", { maximumFractionDigits: 2 })}
-                    </strong>
-                  </div>
-                )}
-
-                <button
-                  type="button"
-                  onClick={handleCreatePaymentLink}
-                  disabled={creatingPaymentLink || !bookingAmount || Number(bookingAmount) <= 0}
-                  className="w-full flex items-center justify-center gap-2 rounded-xl bg-[#EC5B13] px-4 py-3 text-sm font-black text-white transition-colors hover:bg-[#d44f0f] disabled:cursor-not-allowed disabled:opacity-50"
-                >
-                  <CreditCard size={16} />
-                  {creatingPaymentLink ? "Creating Payment Link..." : "Generate Payment Link"}
-                </button>
-
-                {generatedPaymentLink && (
-                  <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-4 space-y-3">
-                    <div className="flex items-center justify-between gap-3">
-                      <div>
-                        <p className="text-sm font-black text-emerald-800">Payment link created</p>
-                        <p className="text-xs text-emerald-700">Amount: ₹{(generatedPaymentAmount || 0).toLocaleString("en-IN", { maximumFractionDigits: 2 })}</p>
+                if (isFullyPaid) {
+                  return (
+                    <div className="rounded-2xl border border-emerald-200 bg-emerald-50 p-5 space-y-2">
+                      <div className="flex items-center gap-2 text-emerald-800">
+                        <CheckCircle2 size={22} />
+                        <h4 className="font-black">Payment Fully Received</h4>
                       </div>
-                      <CheckCircle2 size={20} className="text-emerald-600" />
+                      <p className="text-sm font-medium text-emerald-800">
+                        This booking has been paid in full. No further payment is pending.
+                      </p>
+                      <p className="text-xs text-emerald-700">
+                        Total received: ₹{(summary!.receivedPaise / 100).toLocaleString("en-IN", { maximumFractionDigits: 2 })}
+                      </p>
                     </div>
-                    <input readOnly value={generatedPaymentLink} className="w-full rounded-lg border border-emerald-200 bg-white px-3 py-2 text-xs text-gray-700" />
-                    <div className="flex flex-wrap gap-2">
-                      <button type="button" onClick={handleCopyPaymentLink} className="inline-flex items-center gap-2 rounded-lg bg-white border border-emerald-200 px-3 py-2 text-xs font-bold text-emerald-800 hover:bg-emerald-100">
-                        <Copy size={14} /> Copy Link
-                      </button>
-                      <a href={generatedPaymentLink} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-2 rounded-lg bg-white border border-emerald-200 px-3 py-2 text-xs font-bold text-emerald-800 hover:bg-emerald-100">
-                        <ExternalLink size={14} /> Open Link
+                  );
+                }
+
+                if (pendingLink) {
+                  return (
+                    <div className="rounded-2xl border border-amber-200 bg-amber-50 p-5 space-y-3">
+                      <div className="flex items-center gap-2 text-amber-800">
+                        <Clock size={18} />
+                        <h4 className="font-black">Payment Link Already Generated</h4>
+                      </div>
+                      <p className="text-sm text-amber-800">
+                        An unpaid payment link for ₹{(Number(pendingLink.amount_paise) / 100).toLocaleString("en-IN", { maximumFractionDigits: 2 })} already exists. Use the existing link instead of creating a duplicate.
+                      </p>
+                      <a href={pendingLink.razorpay_payment_link_url || "#"} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-2 rounded-xl bg-white border border-amber-200 px-4 py-3 text-sm font-bold text-amber-900 hover:bg-amber-100">
+                        <ExternalLink size={16} /> Open Existing Payment Link
                       </a>
                     </div>
+                  );
+                }
+
+                if (hasReceivedPayment && summary && summary.pendingPaise > 0) {
+                  return (
+                    <div className="rounded-2xl border border-gray-200 p-5 space-y-4">
+                      <div className="flex items-center gap-2">
+                        <CreditCard size={18} className="text-[#EC5B13]" />
+                        <h4 className="font-black text-gray-900">Collect Remaining Payment</h4>
+                      </div>
+                      <div className="rounded-xl bg-amber-50 border border-amber-100 p-4">
+                        <p className="text-xs font-bold uppercase tracking-wider text-amber-700">Automatically calculated remaining amount</p>
+                        <p className="mt-1 text-2xl font-black text-amber-800">₹{(summary.pendingPaise / 100).toLocaleString("en-IN", { maximumFractionDigits: 2 })}</p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleCreatePaymentLink("remaining")}
+                        disabled={creatingPaymentLink || paymentSummaryLoading}
+                        className="w-full flex items-center justify-center gap-2 rounded-xl bg-[#EC5B13] px-4 py-3 text-sm font-black text-white transition-colors hover:bg-[#d44f0f] disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        <CreditCard size={16} />
+                        {creatingPaymentLink ? "Creating Payment Link..." : `Generate Remaining Payment Link · ₹${(summary.pendingPaise / 100).toLocaleString("en-IN")}`}
+                      </button>
+                    </div>
+                  );
+                }
+
+                if (hasPaymentRecord) {
+                  return (
+                    <div className="rounded-2xl border border-gray-200 p-5 space-y-4">
+                      <div className="flex items-center gap-2">
+                        <CreditCard size={18} className="text-[#EC5B13]" />
+                        <h4 className="font-black text-gray-900">Initial Booking Payment</h4>
+                      </div>
+                      <p className="text-sm text-gray-600">No advance has been received yet. Use the existing payment history link above if the customer already has it, or refresh after the payment is completed.</p>
+                    </div>
+                  );
+                }
+
+                return (
+                  <div className="rounded-2xl border border-gray-200 p-5 space-y-4">
+                    <div className="flex items-center gap-2">
+                      <CreditCard size={18} className="text-[#EC5B13]" />
+                      <h4 className="font-black text-gray-900">Generate Advance Payment Link</h4>
+                    </div>
+                    <p className="text-xs text-gray-500">Enter the total agreed booking amount. The remaining balance will be calculated automatically after the advance is received.</p>
+                    <div>
+                      <label className="block text-xs font-bold text-gray-600 mb-2">Total Booking Amount (INR)</label>
+                      <input
+                        type="number"
+                        min="1"
+                        step="0.01"
+                        value={bookingAmount}
+                        onChange={(e) => setBookingAmount(e.target.value)}
+                        placeholder="e.g. 60000"
+                        className="w-full rounded-xl border border-gray-200 px-4 py-3 text-sm outline-none focus:border-[#EC5B13] focus:ring-2 focus:ring-[#EC5B13]/10"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-bold text-gray-600 mb-2">Initial Payment Type</label>
+                      <select
+                        value={paymentType}
+                        onChange={(e) => setPaymentType(e.target.value as "advance_20" | "advance_30" | "full")}
+                        className="w-full rounded-xl border border-gray-200 bg-white px-4 py-3 text-sm outline-none focus:border-[#EC5B13]"
+                      >
+                        <option value="advance_20">20% Advance</option>
+                        <option value="advance_30">30% Advance</option>
+                        <option value="full">Full Payment</option>
+                      </select>
+                    </div>
+                    {bookingAmount && Number(bookingAmount) > 0 && (
+                      <div className="rounded-xl bg-gray-50 p-3 text-sm flex items-center justify-between">
+                        <span className="text-gray-500">Payment link amount</span>
+                        <strong className="text-gray-900">
+                          ₹{(paymentType === "advance_20" ? Number(bookingAmount) * 0.2 : paymentType === "advance_30" ? Number(bookingAmount) * 0.3 : Number(bookingAmount)).toLocaleString("en-IN", { maximumFractionDigits: 2 })}
+                        </strong>
+                      </div>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => handleCreatePaymentLink("initial")}
+                      disabled={creatingPaymentLink || !bookingAmount || Number(bookingAmount) <= 0}
+                      className="w-full flex items-center justify-center gap-2 rounded-xl bg-[#EC5B13] px-4 py-3 text-sm font-black text-white transition-colors hover:bg-[#d44f0f] disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      <CreditCard size={16} />
+                      {creatingPaymentLink ? "Creating Payment Link..." : "Generate Advance Payment Link"}
+                    </button>
                   </div>
-                )}
-              </div>
+                );
+              })()}
+
+              {generatedPaymentLink && (
+                <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-4 space-y-3">
+                  <div className="flex items-center justify-between gap-3">
+                    <div>
+                      <p className="text-sm font-black text-emerald-800">Payment link ready</p>
+                      <p className="text-xs text-emerald-700">Amount: ₹{(generatedPaymentAmount || 0).toLocaleString("en-IN", { maximumFractionDigits: 2 })}</p>
+                    </div>
+                    <CheckCircle2 size={20} className="text-emerald-600" />
+                  </div>
+                  <input readOnly value={generatedPaymentLink} className="w-full rounded-lg border border-emerald-200 bg-white px-3 py-2 text-xs text-gray-700" />
+                  <div className="flex flex-wrap gap-2">
+                    <button type="button" onClick={handleCopyPaymentLink} className="inline-flex items-center gap-2 rounded-lg bg-white border border-emerald-200 px-3 py-2 text-xs font-bold text-emerald-800 hover:bg-emerald-100">
+                      <Copy size={14} /> Copy Link
+                    </button>
+                    <a href={generatedPaymentLink} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-2 rounded-lg bg-white border border-emerald-200 px-3 py-2 text-xs font-bold text-emerald-800 hover:bg-emerald-100">
+                      <ExternalLink size={14} /> Open Link
+                    </a>
+                  </div>
+                </div>
+              )}
             </div>
           </div>
         </div>

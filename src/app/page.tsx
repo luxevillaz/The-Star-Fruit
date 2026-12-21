@@ -1,5 +1,4 @@
 import { Metadata } from "next";
-import ErrorPage from "@/components/ErrorPage";
 import Navbar from "@/components/Navbar";
 import Hero from "@/components/Hero";
 import SearchWidget from "@/components/SearchWidget";
@@ -11,9 +10,6 @@ import FAQSection from "@/components/FAQSection";
 import Footer from "@/components/Footer";
 import EnquirySection from "@/components/EnquirySection";
 import { Suspense } from "react";
-
-// Toggle this to false when ready to restore the normal home page
-const SHOW_ERROR_PAGE = true;
 
 export const metadata: Metadata = {
   title: "Luxevillaz | #1 Best Villas in Goa at upto 70% off",
@@ -58,10 +54,6 @@ export const metadata: Metadata = {
 };
 
 export default function Home() {
-  if (SHOW_ERROR_PAGE) {
-    return <ErrorPage />;
-  }
-
   return (
     <main className="min-h-screen bg-white">
       <Navbar />

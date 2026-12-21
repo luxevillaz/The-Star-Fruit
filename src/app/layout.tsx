@@ -3,6 +3,10 @@ import { Inter, Playfair_Display } from "next/font/google";
 import "./globals.css";
 import Script from "next/script";
 import FacebookPixelTracker from "@/components/FacebookPixelTracker";
+import ErrorPage from "@/components/ErrorPage";
+
+// Set to false when ready to restore the full website
+const MAINTENANCE_MODE = true;
 
 const inter = Inter({
   variable: "--font-inter",
@@ -98,23 +102,29 @@ export default function RootLayout({
       <body
         className={`${inter.variable} ${playfair.variable} font-sans antialiased bg-white text-gray-900`}
       >
-        <noscript>
-          <iframe
-            src="https://www.googletagmanager.com/ns.html?id=GTM-KM3XW6WR"
-            height="0"
-            width="0"
-            style={{ display: "none", visibility: "hidden" }}
-          ></iframe>
-          <img
-            height="1"
-            width="1"
-            style={{ display: "none" }}
-            src={`https://www.facebook.com/tr?id=1767920130876116&ev=PageView&noscript=1`}
-            alt=""
-          />
-        </noscript>
-        <FacebookPixelTracker />
-        {children}
+        {MAINTENANCE_MODE ? (
+          <ErrorPage />
+        ) : (
+          <>
+            <noscript>
+              <iframe
+                src="https://www.googletagmanager.com/ns.html?id=GTM-KM3XW6WR"
+                height="0"
+                width="0"
+                style={{ display: "none", visibility: "hidden" }}
+              ></iframe>
+              <img
+                height="1"
+                width="1"
+                style={{ display: "none" }}
+                src={`https://www.facebook.com/tr?id=1767920130876116&ev=PageView&noscript=1`}
+                alt=""
+              />
+            </noscript>
+            <FacebookPixelTracker />
+            {children}
+          </>
+        )}
       </body>
     </html>
   );

@@ -6,7 +6,7 @@ import FacebookPixelTracker from "@/components/FacebookPixelTracker";
 import ErrorPage from "@/components/ErrorPage";
 
 // Set to false when ready to restore the full website
-const MAINTENANCE_MODE = true;
+const MAINTENANCE_MODE = false;
 
 const inter = Inter({
   variable: "--font-inter",
